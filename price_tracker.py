@@ -540,6 +540,49 @@ def save_history(path: str, history: list[dict]):
         writer.writerows(history)
 
 
+def should_log_history_entry(
+    last_reliable: dict | None,
+    price: int | None,
+    in_stock: int,
+    last_price: int | None,
+    last_stock: int,
+) -> bool:
+    """Return True only for the initial baseline entry or an actual price/stock-status change."""
+    if price is None:
+        return False
+    if last_reliable is None:
+        return True
+    if last_price is None or price != last_price:
+        return True
+    if in_stock in (0, 1) and in_stock != last_stock:
+        return True
+    return False
+
+
+def compact_history(rows: list[dict], baseline_price: int | None = None) -> list[dict]:
+    """Keep only the initial valid entry and rows where price or stock status changed."""
+    min_valid = baseline_price * 0.2 if baseline_price and baseline_price > 1000 else 0
+    compacted: list[dict] = []
+    last_price: int | None = None
+    last_stock: int = -1
+
+    for row in rows:
+        event_text = str(row.get("event") or "")
+        if "unreliable" in event_text or "rejected_price" in event_text:
+            continue
+        price = _price(row.get("price"))
+        if price is None or price <= 0 or price < min_valid:
+            continue
+        stock = read_stock(row, default=-1)
+        last_rel = compacted[-1] if compacted else None
+        if should_log_history_entry(last_rel, price, stock, last_price, last_stock):
+            compacted.append(row)
+            last_price = price
+            if stock in (0, 1):
+                last_stock = stock
+    return compacted
+
+
 def save_products():
     PRODUCTS_PATH.write_text(json.dumps(PRODUCTS, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
@@ -726,9 +769,10 @@ async def main():
             product["history_file"] = history_file
             history = load_history(history_file)
             last_reliable = next((row for row in reversed(history) if str(row.get("price", "")).strip()), None)
+            last_known_stock_row = next((row for row in reversed(history) if read_stock(row, default=-1) in (0, 1)), None)
             last_price = _price(last_reliable.get("price")) if last_reliable else baseline
-            last_stock = read_stock(last_reliable or {}, default=-1)
-            last_upcoming_sale = _price(last_reliable.get("upcoming_sale_price")) if last_reliable else None
+            last_stock = read_stock(last_known_stock_row or {}, default=-1)
+            last_upcoming_sale = _price(product.get("upcoming_sale_price")) or (_price(last_reliable.get("upcoming_sale_price")) if last_reliable else None)
             last_upcoming_notice_date = product.get("upcoming_sale_notified_date") or (last_reliable or {}).get("upcoming_sale_notified_date")
 
             corrections = _update_product_metadata(product, data, timestamp)
@@ -736,14 +780,6 @@ async def main():
                 print(f"    🔧 Audit corrected tracked metadata: {', '.join(sorted(set(corrections)))}")
 
             if not valid:
-                history.append({
-                    "timestamp": timestamp,
-                    "price": "",
-                    "compare_at_price": "",
-                    "in_stock": in_stock,
-                    "event": "rejected_price" if rejected_price is not None else "unreliable",
-                })
-                save_history(history_file, history)
                 summary_lines.append(f"- ⚠️ **Item #{index}** — unreliable price read; availability: {stock_label(in_stock)}")
                 output_lines.extend([f"product{index}_price=", f"product{index}_compare_at=", f"product{index}_stock=unknown", f"product{index}_changed=false"])
                 audit_complete = False
@@ -843,17 +879,21 @@ async def main():
             if audit_due and corrections:
                 event += "daily_audit_correction;"
 
-            history.append({
-                "timestamp": timestamp,
-                "price": price,
-                "compare_at_price": compare_at or "",
-                "upcoming_sale_price": data.get("upcoming_sale_price") or "",
-                "upcoming_sale_days": data.get("upcoming_sale_days") or "",
-                "upcoming_sale_notified_date": upcoming_notice_date,
-                "in_stock": in_stock,
-                "event": event.rstrip(";"),
-            })
-            save_history(history_file, history)
+            if should_log_history_entry(last_reliable, price, in_stock, last_price, last_stock):
+                row_event = event.rstrip(";")
+                if last_reliable is None and not row_event:
+                    row_event = "baseline"
+                history.append({
+                    "timestamp": timestamp,
+                    "price": price,
+                    "compare_at_price": compare_at or "",
+                    "upcoming_sale_price": data.get("upcoming_sale_price") or "",
+                    "upcoming_sale_days": data.get("upcoming_sale_days") or "",
+                    "upcoming_sale_notified_date": upcoming_notice_date,
+                    "in_stock": in_stock,
+                    "event": row_event,
+                })
+                save_history(history_file, history)
             if price is not None:
                 old_low = _price(product.get("lowest_price"))
                 product["lowest_price"] = min(old_low, price) if old_low is not None else price

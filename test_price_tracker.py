@@ -143,5 +143,53 @@ class DailyAuditTests(unittest.TestCase):
         self.assertFalse(is_daily_audit_due(at_1015_pk, {"last_completed_local_date": "2026-09-30"}))
 
 
+
+
+class ChangeOnlyHistoryLoggingTests(unittest.TestCase):
+    def test_logs_initial_baseline_when_history_is_empty(self):
+        from price_tracker import should_log_history_entry
+        self.assertTrue(should_log_history_entry(None, 3150, 1, 3150, -1))
+
+    def test_skips_redundant_row_when_price_and_stock_unchanged(self):
+        from price_tracker import should_log_history_entry
+        last = {"price": "3150", "in_stock": "1"}
+        self.assertFalse(should_log_history_entry(last, 3150, 1, 3150, 1))
+
+    def test_skips_row_when_price_unchanged_and_stock_unknown(self):
+        from price_tracker import should_log_history_entry
+        last = {"price": "3150", "in_stock": "1"}
+        self.assertFalse(should_log_history_entry(last, 3150, -1, 3150, 1))
+
+    def test_logs_row_when_price_changes(self):
+        from price_tracker import should_log_history_entry
+        last = {"price": "3150", "in_stock": "1"}
+        self.assertTrue(should_log_history_entry(last, 3071, 1, 3150, 1))
+
+    def test_logs_row_when_stock_switches_in_to_out_or_out_to_in(self):
+        from price_tracker import should_log_history_entry
+        last_in = {"price": "3150", "in_stock": "1"}
+        last_out = {"price": "3150", "in_stock": "0"}
+        self.assertTrue(should_log_history_entry(last_in, 3150, 0, 3150, 1))
+        self.assertTrue(should_log_history_entry(last_out, 3150, 1, 3150, 0))
+
+    def test_compact_history_keeps_baseline_and_actual_changes_only(self):
+        from price_tracker import compact_history
+        rows = [
+            {"timestamp": "2026-10-01 00:00 UTC", "price": "22000", "in_stock": "1", "event": "baseline"},
+            {"timestamp": "2026-10-01 00:30 UTC", "price": "22000", "in_stock": "1", "event": ""},
+            {"timestamp": "2026-10-01 01:00 UTC", "price": "", "in_stock": "-1", "event": "unreliable"},
+            {"timestamp": "2026-10-02 00:00 UTC", "price": "22000", "in_stock": "0", "event": "out_of_stock"},
+            {"timestamp": "2026-10-02 00:30 UTC", "price": "22000", "in_stock": "0", "event": ""},
+            {"timestamp": "2026-10-03 00:00 UTC", "price": "17875", "in_stock": "1", "event": "price_change;restock"},
+            {"timestamp": "2026-10-03 00:30 UTC", "price": "17875", "in_stock": "1", "event": ""},
+        ]
+        compacted = compact_history(rows, baseline_price=22000)
+        self.assertEqual([r["timestamp"] for r in compacted], [
+            "2026-10-01 00:00 UTC",
+            "2026-10-02 00:00 UTC",
+            "2026-10-03 00:00 UTC",
+        ])
+
+
 if __name__ == "__main__":
     unittest.main()
