@@ -74,6 +74,24 @@ class NtfyLinkTests(unittest.TestCase):
         self.assertIn(f"Product link: {url}", body)
         self.assertEqual(headers["Click"], url)
 
+    def test_notification_includes_lowest_ever_price_when_provided(self):
+        url = "https://shop.example/products/item?id=123"
+        with patch("price_tracker.NTFY_TOPIC", "sitewatch"), patch("price_tracker.http.client.HTTPSConnection") as connection_class:
+            connection = connection_class.return_value
+            connection.getresponse.return_value.status = 200
+            notify("Price change", "Price increased", "warning", product_url=url, lowest_price=3071)
+
+        body = connection.request.call_args.kwargs["body"].decode("utf-8")
+        self.assertIn("Lowest ever price: Rs. 3,071", body)
+        self.assertLess(body.index("Lowest ever price: Rs. 3,071"), body.index(f"Product link: {url}"))
+
+    def test_lowest_recorded_price_considers_history_product_and_current(self):
+        from price_tracker import lowest_recorded_price
+        history = [{"price": "3150"}, {"price": "3071"}]
+        self.assertEqual(lowest_recorded_price({"lowest_price": 3100}, history, current_price=3200), 3071)
+        self.assertEqual(lowest_recorded_price({"lowest_price": 3000}, history, current_price=3200), 3000)
+        self.assertEqual(lowest_recorded_price({"lowest_price": 3000}, history, current_price=2950), 2950)
+
 
 class ProductInputTests(unittest.TestCase):
     def test_url_only_input_creates_a_discoverable_product(self):

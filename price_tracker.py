@@ -647,7 +647,16 @@ def _update_product_metadata(product, data, timestamp):
     return corrected
 
 
-def notify(title, message, tags, product_url=None):
+def lowest_recorded_price(product: dict, history: list[dict], current_price: int | None = None) -> int | None:
+    seen = [_price(row.get("price")) for row in history if str(row.get("price", "")).strip()]
+    candidates = [v for v in seen if v is not None]
+    for extra in (_price(product.get("lowest_price")), _price(current_price)):
+        if extra is not None:
+            candidates.append(extra)
+    return min(candidates) if candidates else None
+
+
+def notify(title, message, tags, product_url=None, lowest_price=None):
     if not NTFY_TOPIC:
         return
     conn = http.client.HTTPSConnection("ntfy.sh", timeout=30)
@@ -656,6 +665,9 @@ def notify(title, message, tags, product_url=None):
         "Tags": tags,
         "Content-Type": "text/plain; charset=utf-8",
     }
+    low_val = _price(lowest_price)
+    if low_val is not None:
+        message = f"{message}\nLowest ever price: {fmt_price(low_val)}"
     parsed_url = urllib.parse.urlparse(str(product_url or "").strip())
     if parsed_url.scheme in ("http", "https") and parsed_url.netloc and not any(c.isspace() for c in str(product_url)):
         product_url = str(product_url).strip()
@@ -791,6 +803,10 @@ async def main():
                 product["baseline_price"] = price
                 last_price = price
 
+            seen_prices = [_price(row.get("price")) for row in history if str(row.get("price", "")).strip()]
+            seen_prices = [value for value in seen_prices if value is not None]
+            lowest_recorded = lowest_recorded_price(product, history, current_price=price)
+
             future_sale_price = data.get("upcoming_sale_price")
             future_sale_days = data.get("upcoming_sale_days")
             local_date = datetime.now(KARACHI).date().isoformat()
@@ -809,6 +825,7 @@ async def main():
                     f"{product_name}\n🔮 Upcoming sale price: Rs. {future_sale_price:,}{countdown_line}\nCurrent price: {fmt_price(price)}{availability_line(in_stock)}",
                     "crystal_ball,shopping_bags",
                     product_url=product.get("url"),
+                    lowest_price=lowest_recorded,
                 )
                 upcoming_notice_date = local_date
             else:
@@ -831,6 +848,7 @@ async def main():
                     f"{direction_emoji} {product_name}\nRs. {last_price:,} -> Rs. {price:,}{sale_line}{upcoming_line}{availability_line(in_stock)}",
                     "pricechart,warning",
                     product_url=product.get("url"),
+                    lowest_price=lowest_recorded,
                 )
 
             if in_stock == 1 and last_stock == 0:
@@ -840,6 +858,7 @@ async def main():
                     f"✅ {product_name} is back in stock!\nCurrent price: {fmt_price(price)}",
                     "white_check_mark,shopping_cart",
                     product_url=product.get("url"),
+                    lowest_price=lowest_recorded,
                 )
             elif in_stock == 0 and last_stock == 1:
                 events.append("Out of stock")
@@ -848,10 +867,9 @@ async def main():
                     f"🚨 {product_name} is no longer available. Current price: {fmt_price(price)}",
                     "warning",
                     product_url=product.get("url"),
+                    lowest_price=lowest_recorded,
                 )
 
-            seen_prices = [_price(row.get("price")) for row in history if str(row.get("price", "")).strip()]
-            seen_prices = [value for value in seen_prices if value is not None]
             if seen_prices and price < min(seen_prices):
                 events.append(f"ALL-TIME LOW: Rs. {price:,} (prev low Rs. {min(seen_prices):,})")
                 upcoming_line = (
@@ -865,6 +883,7 @@ async def main():
                     f"🏆📉 {product_name}\nNew lowest price: Rs. {price:,}\nPrevious low: Rs. {min(seen_prices):,}{upcoming_line}{availability_line(in_stock)}",
                     "chart_with_downwards_trend,partying_face",
                     product_url=product.get("url"),
+                    lowest_price=lowest_recorded,
                 )
 
             event = ""
