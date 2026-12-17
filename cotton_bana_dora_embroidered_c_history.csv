@@ -1,0 +1,14 @@
+timestamp,price,compare_at_price,upcoming_sale_price,upcoming_sale_days,upcoming_sale_notified_date,in_stock,event
+2026-10-23 01:54 UTC,6300,,,,,1,baseline
+2026-10-23 01:58 UTC,6293,8990,,,,1,price_change;all_time_low
+2026-11-23 13:00 UTC,6293,8990,,,,0,out_of_stock;daily_audit_correction
+2026-11-25 08:00 UTC,6293,8990,,,,1,restock;daily_audit_correction
+2026-11-25 17:00 UTC,6293,8990,,,,0,out_of_stock;daily_audit_correction
+2026-11-26 07:30 UTC,6293,8990,,,,1,restock;daily_audit_correction
+2026-12-08 08:00 UTC,6293,8990,,,,0,out_of_stock
+2026-12-09 08:00 UTC,6293,8990,,,,1,restock
+2026-12-12 09:00 UTC,6293,8990,,,,0,out_of_stock
+2026-12-14 08:00 UTC,6293,8990,,,,1,restock
+2026-12-15 07:30 UTC,6293,8990,,,,0,out_of_stock
+2026-12-15 11:30 UTC,6293,8990,,,,1,restock
+2026-12-16 12:00 UTC,6293,8990,,,,0,out_of_stock

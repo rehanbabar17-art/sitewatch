@@ -1,0 +1,3 @@
+timestamp,price,compare_at_price,upcoming_sale_price,upcoming_sale_days,upcoming_sale_notified_date,in_stock,event
+2026-09-27 14:11 UTC,5990,,,,,1,
+2026-09-30 18:06 UTC,5990,5990,,,,0,stock_correction_confirmed

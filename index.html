@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <script>
+      (function () {
+        var OrigWebSocket = window.WebSocket;
+        if (!OrigWebSocket) return;
+        function FakeViteWebSocket(url, protocols) {
+          this.url = String(url || '');
+          this.protocol = typeof protocols === 'string' ? protocols : 'vite-hmr';
+          this.readyState = 1; // OPEN
+          this.OPEN = 1;
+          this.CONNECTING = 0;
+          this.CLOSING = 2;
+          this.CLOSED = 3;
+          this.bufferedAmount = 0;
+          this.extensions = '';
+          this.binaryType = 'blob';
+        }
+        FakeViteWebSocket.prototype.send = function () {};
+        FakeViteWebSocket.prototype.close = function () {};
+        FakeViteWebSocket.prototype.addEventListener = function () {};
+        FakeViteWebSocket.prototype.removeEventListener = function () {};
+        FakeViteWebSocket.prototype.dispatchEvent = function () { return true; };
+
+        var WrappedWebSocket = function (url, protocols) {
+          var urlStr = String(url || '');
+          var isViteHmr =
+            protocols === 'vite-hmr' ||
+            (Array.isArray(protocols) && protocols.indexOf('vite-hmr') !== -1) ||
+            urlStr.indexOf('24678') !== -1 ||
+            urlStr.indexOf('?token=') !== -1;
+          if (isViteHmr) {
+            return new FakeViteWebSocket(urlStr, protocols);
+          }
+          return protocols !== undefined ? new OrigWebSocket(url, protocols) : new OrigWebSocket(url);
+        };
+        WrappedWebSocket.prototype = OrigWebSocket.prototype;
+        WrappedWebSocket.CONNECTING = 0;
+        WrappedWebSocket.OPEN = 1;
+        WrappedWebSocket.CLOSING = 2;
+        WrappedWebSocket.CLOSED = 3;
+        window.WebSocket = WrappedWebSocket;
+
+        window.addEventListener('unhandledrejection', function (e) {
+          var msg = e && e.reason && (e.reason.message || String(e.reason));
+          if (msg && msg.indexOf('WebSocket closed without opened') !== -1) {
+            e.preventDefault();
+          }
+        });
+
+        if (
+          'serviceWorker' in navigator &&
+          (location.hostname === 'localhost' || location.hostname.indexOf('ais-dev-') === 0)
+        ) {
+          navigator.serviceWorker.getRegistrations().then(function (regs) {
+            if (regs && regs.length > 0) {
+              Promise.all(regs.map(function (r) { return r.unregister(); })).then(function () {
+                if ('caches' in window) {
+                  caches.keys().then(function (keys) {
+                    return Promise.all(keys.map(function (k) { return caches.delete(k); }));
+                  }).catch(function () {});
+                }
+              });
+            }
+          }).catch(function () {});
+        }
+      })();
+    </script>
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Product Sales and Stock Tracker</title>
+    <meta name="description" content="Automated e-commerce price and stock tracker with Backblaze B2 dashboard sync, price history charts, and PWA support." />
+    <meta property="og:title" content="Product Sales and Stock Tracker" />
+    <meta property="og:description" content="Automated e-commerce price and stock tracker with Backblaze B2 dashboard sync, price history charts, and PWA support." />
+    <meta property="og:type" content="website" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="theme-color" content="#0b0f17" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="apple-mobile-web-app-title" content="Product Sales and Stock Tracker" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <link rel="icon" type="image/svg+xml" href="/icon.svg" />
+    <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

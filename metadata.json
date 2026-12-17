@@ -1,0 +1,6 @@
+{
+  "name": "Product Sales and Stock Tracker",
+  "description": "Automated e-commerce price and stock tracker with Backblaze B2 dashboard sync, price history charts, and PWA support.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

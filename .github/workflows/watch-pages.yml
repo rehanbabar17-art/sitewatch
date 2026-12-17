@@ -1,0 +1,55 @@
+name: Watch Page Sections
+
+on:
+  schedule:
+    # Runs every 30 minutes automatically on GitHub Actions
+    - cron: '*/30 * * * *'
+  workflow_dispatch:
+    inputs:
+      force_check_all:
+        description: 'Check all enabled page watchers regardless of interval'
+        required: false
+        default: true
+        type: boolean
+
+concurrency:
+  group: sitewatch-pages-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  actions: write
+
+env:
+  NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+  B2_KEY_ID: ${{ secrets.B2_KEY_ID }}
+  B2_APPLICATION_KEY: ${{ secrets.B2_APPLICATION_KEY }}
+  B2_BUCKET: ${{ secrets.B2_BUCKET }}
+  B2_ENDPOINT: ${{ secrets.B2_ENDPOINT }}
+  FORCE_CHECK_ALL: ${{ inputs.force_check_all || 'false' }}
+
+jobs:
+  watch-pages:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Keep scheduled workflow active
+        if: github.event_name == 'schedule'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh api --method PUT "/repos/${{ github.repository }}/actions/workflows/watch-pages.yml/enable" || true
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install Python deps
+        run: |
+          pip install -r requirements.txt
+          python -m playwright install chromium
+
+      - name: Check watched webpage portions & send ntfy alerts
+        run: python3 page_watcher.py

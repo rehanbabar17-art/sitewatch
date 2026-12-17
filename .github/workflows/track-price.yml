@@ -1,0 +1,93 @@
+name: Track Prices
+
+on:
+  schedule:
+    # 04:05 UTC = 09:05 Asia/Karachi; the first run after 09:00 audits all metadata.
+    - cron: '5 4 * * *'
+  workflow_dispatch:
+    inputs:
+      add_product_json:
+        description: 'Optional product URL (name and prices are discovered automatically) or JSON product object'
+        required: false
+        type: string
+      clear_history:
+        description: 'Clear all cached CSV price history before this run'
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: sitewatch-track-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  actions: write
+
+env:
+  NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+  ADD_PRODUCT_JSON: ${{ inputs.add_product_json }}
+  B2_KEY_ID: ${{ secrets.B2_KEY_ID }}
+  B2_APPLICATION_KEY: ${{ secrets.B2_APPLICATION_KEY }}
+  B2_BUCKET: ${{ secrets.B2_BUCKET }}
+  B2_ENDPOINT: ${{ secrets.B2_ENDPOINT }}
+
+jobs:
+  track:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Keep scheduled workflow active
+        if: github.event_name == 'schedule'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh api --method PUT "/repos/${{ github.repository }}/actions/workflows/track-price.yml/enable" || true
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install Python deps
+        run: |
+          pip install -r requirements.txt
+          python -m playwright install chromium
+
+      # This restores the previous Actions cache only as a one-time bootstrap
+      # source. B2 is authoritative after the first successful upload.
+      - name: Restore legacy cache for B2 bootstrap
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            *.csv
+            products.json
+          key: sitewatch-data-${{ github.run_id }}
+          restore-keys: |
+            sitewatch-data-
+
+      - name: Restore products and history from B2
+        env:
+          B2_COMMAND: download
+        run: python3 b2_sync.py
+
+      - name: Clear price history for a fresh test
+        if: ${{ inputs.clear_history == true }}
+        env:
+          B2_COMMAND: clear-history
+        run: python3 b2_sync.py
+
+      - name: Record prices & stock
+        id: price
+        run: python3 price_tracker.py
+
+      - name: Upload price history and products to B2
+        if: ${{ always() && steps.price.outcome == 'success' }}
+        env:
+          B2_COMMAND: upload
+        run: python3 b2_sync.py
+
+      - name: Secure cleanup of local private data
+        if: always()
+        run: rm -f products.json audit_state.json *.csv
