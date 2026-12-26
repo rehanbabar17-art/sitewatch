@@ -531,78 +531,188 @@ async def fetch_daraz_product(page, product: dict) -> dict:
             "resolved_url": target_url,
         }
 
-    # Extract strictly from Daraz's main PDP DOM / __moduleData__ — NEVER from "Just For You" or whole page!
-    dom_info = await page.evaluate(
-        """() => {
-            const pickText = (selectors) => {
-                for (const sel of selectors) {
-                    const el = document.querySelector(sel);
-                    if (el && el.textContent && el.textContent.trim()) {
-                        return el.textContent.trim();
+    # Extract strictly from Daraz's main PDP DOM / __moduleData__ — NEVER from "Just For You",
+    # NEVER from sku.quantity.limit.max (always 5 even when OOS), and NEVER from JSON-LD availability
+    # (Daraz hardcodes schema.org/InStock even on out-of-stock pages).
+    async def read_daraz_snapshot() -> dict:
+        return await page.evaluate(
+            """() => {
+                const pickText = (selectors) => {
+                    for (const sel of selectors) {
+                        const el = document.querySelector(sel);
+                        if (el && el.textContent && el.textContent.trim()) {
+                            return el.textContent.trim();
+                        }
+                    }
+                    return '';
+                };
+
+                const saleText = pickText([
+                    '#module_product_price_1 .pdp-price_type_normal',
+                    '.pdp-product-price .pdp-price_type_normal',
+                    '[data-spm="product_price"] .pdp-price_type_normal',
+                    '.pdp-price_color_orange'
+                ]);
+                const origText = pickText([
+                    '#module_product_price_1 .pdp-price_type_deleted',
+                    '.pdp-product-price .pdp-price_type_deleted',
+                    '[data-spm="product_price"] .pdp-price_type_deleted'
+                ]);
+
+                let modSale = null;
+                let modOrig = null;
+                let modStock = null;
+                let modOpDisabled = false;
+                let modOpText = '';
+                try {
+                    const fields = window.__moduleData__?.data?.root?.fields;
+                    const skuInfos = fields?.skuInfos;
+                    if (skuInfos && typeof skuInfos === 'object') {
+                        const keys = Object.keys(skuInfos).filter(k => k !== '0');
+                        const chosenKey = fields?.core?.skuId || keys[0] || '0';
+                        const sku = skuInfos[chosenKey] || skuInfos[keys[0]] || skuInfos['0'];
+                        if (sku?.price?.salePrice?.value != null) modSale = sku.price.salePrice.value;
+                        if (sku?.price?.originalPrice?.value != null) modOrig = sku.price.originalPrice.value;
+                        // Only trust explicit numeric sku.stock — NEVER sku.quantity.limit.max (per-order cap, always ~5 even when OOS!)
+                        if (typeof sku?.stock === 'number') modStock = sku.stock;
+                        if (sku?.quantity?.limit?.max === 0) modStock = 0;
+                        if (sku?.operation && typeof sku.operation === 'object') {
+                            modOpDisabled = Boolean(sku.operation.disable);
+                            modOpText = String(sku.operation.text || '').toLowerCase();
+                        }
+                    }
+                } catch {}
+
+                // Gather text from ALL matching PDP action/quantity/info containers (querySelectorAll, not querySelector!)
+                const containerEls = Array.from(document.querySelectorAll(
+                    '#module_add_to_cart, .pdp-cart-concern, #module_quantity-input, .quantity-content-warning, ' +
+                    '.pdp-mod-product-info-section, .pdp-mod-product-badge-wrapper, .pdp-mod-product-price-section, ' +
+                    '#module_product_price_1, .add-to-cart-buy-now-btn'
+                ));
+                const combinedActionText = containerEls
+                    .map(el => (el.innerText || el.textContent || '').toLowerCase())
+                    .join(' \\n ');
+
+                // Restrict buy button checks strictly to the main cart/action area
+                const buyButtons = Array.from(document.querySelectorAll(
+                    '#module_add_to_cart button, .pdp-cart-concern button, .add-to-cart-buy-now-btn button'
+                ));
+                let hasActiveBuyBtn = false;
+                let hasDisabledBuyBtn = false;
+                let hasOosButtonText = false;
+                const btnTexts = [];
+                for (const btn of buyButtons) {
+                    const txt = (btn.textContent || '').trim().toLowerCase();
+                    btnTexts.push(txt);
+                    const cs = window.getComputedStyle(btn);
+                    const isVisuallyDisabled =
+                        cs.pointerEvents === 'none' ||
+                        cs.cursor === 'not-allowed' ||
+                        parseFloat(cs.opacity || '1') < 0.7;
+                    const disabled =
+                        btn.disabled ||
+                        btn.getAttribute('aria-disabled') === 'true' ||
+                        btn.classList.contains('disabled') ||
+                        btn.classList.contains('pdp-button_disabled') ||
+                        isVisuallyDisabled;
+                    if (
+                        txt.includes('out of stock') ||
+                        txt.includes('sold out') ||
+                        txt.includes('wishlist') ||
+                        txt.includes('notify') ||
+                        txt.includes('unavailable')
+                    ) {
+                        hasOosButtonText = true;
+                    } else if (txt.includes('add to cart') || txt.includes('buy now')) {
+                        if (disabled) hasDisabledBuyBtn = true;
+                        else hasActiveBuyBtn = true;
                     }
                 }
-                return '';
-            };
 
-            const saleText = pickText([
-                '#module_product_price_1 .pdp-price_type_normal',
-                '.pdp-product-price .pdp-price_type_normal',
-                '[data-spm="product_price"] .pdp-price_type_normal',
-                '.pdp-price_color_orange'
-            ]);
-            const origText = pickText([
-                '#module_product_price_1 .pdp-price_type_deleted',
-                '.pdp-product-price .pdp-price_type_deleted',
-                '[data-spm="product_price"] .pdp-price_type_deleted'
-            ]);
+                const oosPatterns = [
+                    'out of stock',
+                    'out-of-stock',
+                    'sold out',
+                    'currently unavailable',
+                    'no longer available',
+                    'not available',
+                    'notify me',
+                    'add to wishlist',
+                    'item is unavailable',
+                    'only 0 left'
+                ];
+                const hasOosSignal =
+                    hasOosButtonText ||
+                    modOpDisabled ||
+                    oosPatterns.some(p => modOpText.includes(p)) ||
+                    oosPatterns.some(p => combinedActionText.includes(p));
 
-            let modSale = null;
-            let modOrig = null;
-            let modStock = null;
-            try {
-                const fields = window.__moduleData__?.data?.root?.fields;
-                const skuInfos = fields?.skuInfos;
-                if (skuInfos && typeof skuInfos === 'object') {
-                    const keys = Object.keys(skuInfos).filter(k => k !== '0');
-                    const chosenKey = fields?.core?.skuId || keys[0] || '0';
-                    const sku = skuInfos[chosenKey] || skuInfos[keys[0]] || skuInfos['0'];
-                    if (sku?.price?.salePrice?.value != null) modSale = sku.price.salePrice.value;
-                    if (sku?.price?.originalPrice?.value != null) modOrig = sku.price.originalPrice.value;
-                    if (typeof sku?.stock === 'number') modStock = sku.stock;
-                    else if (typeof sku?.quantity?.limit?.max === 'number') modStock = sku.quantity.limit.max;
-                }
-            } catch {}
+                const hasCartModule = Boolean(
+                    document.querySelector('#module_add_to_cart, .pdp-cart-concern, .add-to-cart-buy-now-btn')
+                );
+                const hasPdpRoot = Boolean(
+                    document.querySelector('.pdp-block, #module_product_title_1, #module_product_price_1, .pdp-mod-product-info-section')
+                );
 
-            const actionBox = document.querySelector('#module_add_to_cart, .pdp-cart-concern, #module_quantity-input, .pdp-mod-product-info-section');
-            const actionText = (actionBox?.innerText || '').toLowerCase();
-            const buyButtons = Array.from(document.querySelectorAll('#module_add_to_cart button, .pdp-cart-concern button, .pdp-button'));
-            const hasActiveBuyBtn = buyButtons.some(btn => {
-                const txt = (btn.textContent || '').toLowerCase();
-                const disabled = btn.disabled || btn.getAttribute('aria-disabled') === 'true' || btn.classList.contains('disabled');
-                return !disabled && (txt.includes('add to cart') || txt.includes('buy now'));
-            });
-            const hasOosSignal =
-                actionText.includes('out of stock') ||
-                actionText.includes('sold out') ||
-                actionText.includes('currently unavailable') ||
-                actionText.includes('notify me');
+                return {
+                    hasPdpRoot,
+                    hasCartModule,
+                    saleText,
+                    origText,
+                    modSale,
+                    modOrig,
+                    modStock,
+                    modOpDisabled,
+                    modOpText,
+                    hasActiveBuyBtn,
+                    hasDisabledBuyBtn,
+                    hasOosSignal,
+                    btnTexts
+                };
+            }"""
+        )
 
-            const hasPdpRoot = Boolean(document.querySelector('.pdp-block, #module_product_title_1, #module_product_price_1, .pdp-mod-product-info-section'));
+    def evaluate_daraz_stock(info: dict) -> tuple[int | None, str]:
+        if info.get("hasOosSignal"):
+            return 0, "oos_signal"
+        mod_stock = info.get("modStock")
+        if isinstance(mod_stock, (int, float)):
+            if mod_stock <= 0:
+                return 0, f"mod_stock={mod_stock}"
+        if info.get("hasDisabledBuyBtn") and not info.get("hasActiveBuyBtn"):
+            return 0, "disabled_buy_btn"
+        if info.get("hasActiveBuyBtn") and info.get("hasCartModule"):
+            if isinstance(mod_stock, (int, float)) and mod_stock <= 0:
+                return 0, f"mod_stock={mod_stock}"
+            return 1, "active_buy_btn"
+        # Do NOT fall back to JSON-LD availability or sku.quantity.limit.max on Daraz!
+        return None, "unverified_stock"
 
-            return {
-                hasPdpRoot,
-                saleText,
-                origText,
-                modSale,
-                modOrig,
-                modStock,
-                hasActiveBuyBtn,
-                hasOosSignal
-            };
-        }"""
-    )
+    # Let client-side stock/out-of-stock hydration finish before reading
+    await asyncio.sleep(1.5)
+    dom_info = await read_daraz_snapshot()
+    in_stock, stock_reason = evaluate_daraz_stock(dom_info)
 
-    ld_price, ld_cmp, ld_stock = _extract_ld_offer(metadata.jsonld, require_pkr_when_high=True)
+    # Anti-flap guard: before trusting an in_stock=1 reading on a previously Out-of-Stock Daraz item,
+    # wait briefly and verify once more so unhydrated frames never trigger false "Back in Stock" alerts.
+    prev_was_oos = (not product.get("delisted")) and int(product.get("in_stock", 0) or 0) == 0
+    if in_stock == 1 and prev_was_oos:
+        await asyncio.sleep(2.5)
+        try:
+            await page.wait_for_load_state("networkidle", timeout=4_000)
+        except Exception:
+            pass
+        recheck_info = await read_daraz_snapshot()
+        recheck_stock, recheck_reason = evaluate_daraz_stock(recheck_info)
+        if recheck_stock == 0:
+            dom_info = recheck_info
+            in_stock = 0
+            stock_reason = f"recheck_{recheck_reason}"
+        elif recheck_stock != 1:
+            in_stock = None
+            stock_reason = f"recheck_{recheck_reason}"
+
+    ld_price, ld_cmp, _ld_stock_ignored = _extract_ld_offer(metadata.jsonld, require_pkr_when_high=True)
     price = _price(dom_info.get("modSale")) or _price(dom_info.get("saleText")) or ld_price
     compare_at = _price(dom_info.get("modOrig")) or _price(dom_info.get("origText")) or ld_cmp
 
@@ -611,19 +721,6 @@ async def fetch_daraz_product(page, product: dict) -> dict:
 
     if price is not None and not is_sane_price(product, price):
         return {"valid": False, "reason": f"Rejected implausible Daraz price Rs. {price}"}
-
-    # Determine stock conservatively from explicit PDP signals
-    mod_stock = dom_info.get("modStock")
-    if dom_info.get("hasOosSignal"):
-        in_stock: int | None = 0
-    elif isinstance(mod_stock, (int, float)):
-        in_stock = 1 if mod_stock > 0 else 0
-    elif dom_info.get("hasActiveBuyBtn"):
-        in_stock = 1
-    elif ld_stock is not None:
-        in_stock = ld_stock
-    else:
-        in_stock = None
 
     if price is None and in_stock is None:
         return {"valid": False, "reason": "Could not verify Daraz price or stock"}
@@ -634,6 +731,7 @@ async def fetch_daraz_product(page, product: dict) -> dict:
         "price": price,
         "compare_at_price": compare_at if compare_at and price and compare_at >= price else None,
         "in_stock": in_stock,
+        "stock_reason": stock_reason,
         "resolved_url": target_url,
         "source": "daraz_pdp",
     }
@@ -786,8 +884,17 @@ def process_product_result(
         product["delisted"] = True
         product["status"] = "Product delisted"
         product["in_stock"] = 0
+        if not product.get("delisted_at"):
+            prev_delisted_row = next(
+                (r for r in reversed(history) if "delisted" in str(r.get("event") or "").lower() and r.get("timestamp")),
+                None,
+            )
+            product["delisted_at"] = (
+                prev_delisted_row["timestamp"] if prev_delisted_row else timestamp
+            )
     else:
         product["delisted"] = False
+        product.pop("delisted_at", None)
         product["status"] = "In Stock" if new_stock > 0 else "Out of Stock"
         product["in_stock"] = new_stock
         if new_price is not None:
@@ -883,11 +990,12 @@ def process_product_result(
                 notified = notify("⚠️ Out of Stock", msg, "warning", link, lowest_price, dry_run=dry_run) or notified
 
     state_tag = "DELISTED" if is_delisted else ("IN_STOCK" if new_stock == 1 else "OUT")
+    reason_suffix = f" [{data['stock_reason']}]" if data.get("stock_reason") else ""
     price_disp = fmt_price(new_price if new_price is not None else prev_price)
     if events:
         event_str = ";".join(events)
         row_price = (prev_price if is_delisted else (new_price if new_price is not None else prev_price))
-        print(f"  [CHANGED:{event_str}] {name[:42]} -> {price_disp} ({state_tag})")
+        print(f"  [CHANGED:{event_str}] {name[:42]} -> {price_disp} ({state_tag}){reason_suffix}")
         if not dry_run:
             history.append({
                 "timestamp": timestamp,
@@ -904,7 +1012,7 @@ def process_product_result(
             product["last_change_event"] = events[0]
         return True, notified
 
-    print(f"  [OK] {name[:48]} -> {price_disp} ({state_tag})")
+    print(f"  [OK] {name[:48]} -> {price_disp} ({state_tag}){reason_suffix}")
     return False, False
 
 
