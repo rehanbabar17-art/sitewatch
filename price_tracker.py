@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
-"""Price and stock tracker for GitHub Actions using Playwright."""
+"""Price, stock, and delisting tracker for GitHub Actions (Shopify .js API + Daraz Playwright)."""
 
 from __future__ import annotations
 
 import asyncio
 import csv
 import html
+import http.client
 import json
 import os
 import re
+import sys
+import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
@@ -16,40 +19,42 @@ from html.parser import HTMLParser
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-NTFY_TOPIC = os.getenv("NTFY_TOPIC", "")
+NTFY_TOPIC = os.getenv("NTFY_TOPIC", "").strip()
+NTFY_SERVER = os.getenv("NTFY_SERVER", "https://ntfy.sh").strip().rstrip("/")
 PRODUCTS_PATH = Path("products.json")
 AUDIT_STATE_PATH = Path("audit_state.json")
 KARACHI = ZoneInfo("Asia/Karachi")
-
-PROMO_KEYWORDS = re.compile(
-    r"\b(?:save\s+rs\.?|rs\.?\s*\d+\s*off|discount|cashback|free\s+delivery|voucher|coupon|deal of the day)\b",
-    re.I,
+BROWSER_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
 )
 
 
 class PageMetadata(HTMLParser):
-    def __init__(self):
+    def __init__(self) -> None:
         super().__init__()
-        self.meta = {}
-        self.jsonld = []
+        self.meta: dict[str, str] = {}
+        self.jsonld: list[object] = []
         self._in_jsonld = False
-        self._script_parts = []
+        self._script_parts: list[str] = []
 
-    def handle_starttag(self, tag, attrs):
-        attrs = {key.lower(): value for key, value in attrs if key}
-        if tag.lower() == "meta":
-            key = (attrs.get("property") or attrs.get("name") or "").lower()
-            if key and attrs.get("content"):
-                self.meta[key] = attrs["content"].strip()
-        elif tag.lower() == "script" and "ld+json" in (attrs.get("type") or "").lower():
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        attr_map = {k.lower(): (v or "") for k, v in attrs if k}
+        t = tag.lower()
+        if t == "meta":
+            key = (attr_map.get("property") or attr_map.get("name") or "").lower()
+            val = attr_map.get("content", "").strip()
+            if key and val:
+                self.meta[key] = val
+        elif t == "script" and "ld+json" in attr_map.get("type", "").lower():
             self._in_jsonld = True
             self._script_parts = []
 
-    def handle_data(self, data):
+    def handle_data(self, data: str) -> None:
         if self._in_jsonld:
             self._script_parts.append(data)
 
-    def handle_endtag(self, tag):
+    def handle_endtag(self, tag: str) -> None:
         if tag.lower() == "script" and self._in_jsonld:
             raw = "".join(self._script_parts).strip()
             if raw:
@@ -61,23 +66,30 @@ class PageMetadata(HTMLParser):
             self._script_parts = []
 
 
-def _read_products():
-    products = []
+def _read_products() -> list[dict]:
+    products: list[dict] = []
     if PRODUCTS_PATH.exists():
         try:
             data = json.loads(PRODUCTS_PATH.read_text(encoding="utf-8"))
             if isinstance(data, list):
                 products = data
         except Exception as exc:
-            print(f"  ⚠ Failed to read cached products.json: {exc}")
+            print(f"  WARN: Failed to read products.json: {exc}")
     if not products and os.getenv("PRODUCTS_JSON"):
         try:
             data = json.loads(os.getenv("PRODUCTS_JSON", "[]"))
             if isinstance(data, list):
                 products = data
         except Exception as exc:
-            print(f"  ⚠ Failed to parse PRODUCTS_JSON: {exc}")
+            print(f"  WARN: Failed to parse PRODUCTS_JSON: {exc}")
     return products
+
+
+def save_products(products: list[dict]) -> None:
+    PRODUCTS_PATH.write_text(
+        json.dumps(products, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
 
 
 def _safe_history_stem(url: str) -> str:
@@ -85,10 +97,10 @@ def _safe_history_stem(url: str) -> str:
     source = f"{parsed.netloc}_{parsed.path.strip('/')}" or parsed.netloc or "product"
     source = urllib.parse.unquote(source)
     stem = re.sub(r"[^a-zA-Z0-9]+", "_", source).strip("_").lower()
-    return (stem[:100] or "product")
+    return stem[:100] or "product"
 
 
-def fmt_price(price):
+def fmt_price(price: int | float | None) -> str:
     if price is None or price == "":
         return "N/A"
     return f"Rs. {int(price):,}"
@@ -109,35 +121,91 @@ def read_stock(row: dict, default: int = -1) -> int:
     return parsed if parsed in (-1, 0, 1) else default
 
 
-def availability_line(in_stock: int) -> str:
-    return f"\nAvailability: {stock_label(in_stock)}"
+def _price(value: object) -> int | None:
+    if value is None or isinstance(value, bool):
+        return None
+    cleaned = re.sub(r"[^\d.]", "", str(value).replace(",", "").strip())
+    if not cleaned:
+        return None
+    try:
+        amount = float(cleaned)
+    except (TypeError, ValueError):
+        return None
+    if amount <= 0 or amount > 100_000_000:
+        return None
+    return int(round(amount))
+
+
+def is_sane_price(product: dict, candidate: int | None) -> bool:
+    if candidate is None or candidate <= 0:
+        return False
+    baseline = _price(product.get("baseline_price")) or _price(product.get("current_price")) or 0
+    # Guard against USD/EUR currency-glitch prices (e.g. $60/$77 instead of Rs. 13,750/17,700)
+    if baseline >= 1000 and candidate < baseline * 0.2:
+        return False
+    if baseline >= 100 and candidate > baseline * 10:
+        return False
+    return True
+
+
+def is_valid_product_url(raw: str | None) -> bool:
+    if not raw:
+        return False
+    parsed = urllib.parse.urlparse(str(raw).strip())
+    host = (parsed.hostname or "").casefold()
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        return False
+    if any(marker in host for marker in ("backblaze", "b2.", ".b2.")):
+        return False
+    return True
+
+
+def product_link(product: dict) -> str | None:
+    for key in ("variant_url", "resolved_url", "url"):
+        val = str(product.get(key) or "").strip()
+        if is_valid_product_url(val):
+            return val
+    return None
+
+
+def is_daraz_url(url: str) -> bool:
+    host = (urllib.parse.urlparse(url).hostname or "").casefold()
+    return "daraz.pk" in host
+
+
+def is_shopify_product(product: dict) -> bool:
+    url = product_link(product) or ""
+    if is_daraz_url(url):
+        return False
+    if product.get("shopify"):
+        return True
+    return "variant=" in url or bool(product.get("variant_id"))
+
+
+def visible_text_from_html(html_text: str) -> str:
+    without_code = re.sub(r"<(script|style|noscript)\b[^>]*>.*?</\1>", " ", html_text, flags=re.I | re.S)
+    return html.unescape(re.sub(r"<[^>]+>", " ", without_code))
 
 
 def is_unavailable_product_page(body: str, title: str = "", status: int | None = None) -> bool:
-    if status is not None and status >= 400:
+    if status is not None and status in (404, 410):
+        return True
+    title_cf = (title or "").strip().casefold()
+    if title_cf in ("error", "404", "page not found", "not found"):
         return True
     combined = f"{title}\n{body}".casefold()
     error_signals = (
         "we’re sorry, an error has occurred",
         "we're sorry, an error has occurred",
         "we seem to have lost this page",
+        "lzdrwb-error-notice",
         "page not found",
         "404 not found",
         "product not found",
+        "this product is no longer available",
+        "sorry! this product is no longer available",
     )
     return any(signal in combined for signal in error_signals)
-
-
-def _price(value):
-    if value is None or isinstance(value, bool):
-        return None
-    try:
-        amount = float(str(value).replace(",", "").strip())
-    except (TypeError, ValueError):
-        return None
-    if amount <= 0 or amount > 100_000_000:
-        return None
-    return int(round(amount))
 
 
 def load_history(path: str) -> list[dict]:
@@ -147,7 +215,7 @@ def load_history(path: str) -> list[dict]:
         return list(csv.DictReader(file))
 
 
-def save_history(path: str, history: list[dict]):
+def save_history(path: str, history: list[dict]) -> None:
     fields = [
         "timestamp",
         "price",
@@ -164,45 +232,59 @@ def save_history(path: str, history: list[dict]):
         writer.writerows(history)
 
 
-def should_log_history_entry(
-    last_reliable: dict | None,
-    price: int | None,
-    in_stock: int,
-    last_price: int | None,
-    last_stock: int,
+def remove_corrupt_currency_rows(product: dict, history: list[dict]) -> tuple[list[dict], int]:
+    """Strip obvious foreign-currency glitch rows (e.g., $60/$77 logged as PKR on Republic Womenswear)."""
+    baseline = _price(product.get("baseline_price")) or 0
+    if baseline < 2000:
+        return history, 0
+    min_ok = baseline * 0.15
+    cleaned: list[dict] = []
+    removed = 0
+    for row in history:
+        row_price = _price(row.get("price"))
+        if row_price is not None and row_price < min_ok:
+            removed += 1
+            continue
+        cleaned.append(row)
+    return cleaned, removed
+
+
+def compute_lowest_valid_price(product: dict, history: list[dict], fallback: int | None) -> int | None:
+    baseline = _price(product.get("baseline_price")) or fallback or 0
+    min_ok = baseline * 0.2 if baseline >= 1000 else 0
+    valid_prices: list[int] = []
+    for row in history:
+        ev = str(row.get("event") or "")
+        if "unreliable" in ev or "rejected_price" in ev:
+            continue
+        p = _price(row.get("price"))
+        if p is not None and p >= min_ok:
+            valid_prices.append(p)
+    if fallback is not None and fallback >= min_ok:
+        valid_prices.append(fallback)
+    return min(valid_prices) if valid_prices else fallback
+
+
+def notify(
+    title: str,
+    message: str,
+    tags: str,
+    product_url: str | None = None,
+    lowest_price: int | None = None,
+    dry_run: bool = False,
 ) -> bool:
-    if price is None:
-        return False
-    if last_reliable is None:
+    if dry_run:
+        print(f"    [DRY-RUN NOTIFY] {title} | {message.splitlines()[0]}")
         return True
-    if last_price is None or price != last_price:
-        return True
-    if in_stock in (0, 1) and in_stock != last_stock:
-        return True
-    return False
-
-
-def save_products(products):
-    PRODUCTS_PATH.write_text(json.dumps(products, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-
-
-def product_link(product: dict) -> str | None:
-    raw = str(product.get("url") or "").strip()
-    parsed = urllib.parse.urlparse(raw)
-    host = (parsed.hostname or "").casefold()
-    if parsed.scheme not in ("http", "https") or not parsed.netloc or any(
-        marker in host for marker in ("backblaze", "b2.", ".b2.")
-    ):
-        return None
-    return raw
-
-
-def notify(title, message, tags, product_url=None, lowest_price=None):
-    import http.client
-
     if not NTFY_TOPIC:
-        return
-    conn = http.client.HTTPSConnection("ntfy.sh", timeout=30)
+        return False
+
+    parsed_server = urllib.parse.urlparse(NTFY_SERVER or "https://ntfy.sh")
+    host = parsed_server.netloc or "ntfy.sh"
+    use_https = parsed_server.scheme != "http"
+    conn_cls = http.client.HTTPSConnection if use_https else http.client.HTTPConnection
+    conn = conn_cls(host, timeout=30)
+
     headers = {
         "Title": title.encode("utf-8"),
         "Tags": tags,
@@ -216,133 +298,677 @@ def notify(title, message, tags, product_url=None, lowest_price=None):
         message = f"{message}\n\nProduct link: {url_to_use}"
         headers["Click"] = url_to_use
     try:
-        conn.request("POST", f"/{NTFY_TOPIC}", body=message.encode("utf-8"), headers=headers)
-        response = conn.getresponse()
-        response.read()
+        conn.request("POST", f"/{NTFY_TOPIC.strip('/')}", body=message.encode("utf-8"), headers=headers)
+        resp = conn.getresponse()
+        resp.read()
+        ok = 200 <= resp.status < 300
+        if not ok:
+            print(f"    WARN: ntfy returned HTTP {resp.status}")
+        return ok
     except Exception as exc:
-        print(f"  ⚠ ntfy failed: {exc}")
+        print(f"    WARN: ntfy failed: {exc}")
+        return False
     finally:
         conn.close()
 
 
-async def fetch_product(page, product: dict) -> dict:
-    target_url = product.get("variant_url") or product.get("resolved_url") or product.get("url")
-    response_status = None
+def _extract_ld_offer(jsonld_items: list[object], require_pkr_when_high: bool) -> tuple[int | None, int | None, int | None]:
+    """Return (price, compare_at_price, in_stock_or_none) from JSON-LD Product schema."""
+
+    def walk(node: object):
+        if isinstance(node, dict):
+            yield node
+            for v in node.values():
+                if isinstance(v, (dict, list)):
+                    yield from walk(v)
+        elif isinstance(node, list):
+            for item in node:
+                yield from walk(item)
+
+    for item in walk(jsonld_items):
+        if str(item.get("@type") or "").casefold() != "product":
+            continue
+        offers = item.get("offers")
+        offer_list = offers if isinstance(offers, list) else ([offers] if isinstance(offers, dict) else [])
+        for offer in offer_list:
+            if not isinstance(offer, dict):
+                continue
+            currency = str(offer.get("priceCurrency") or "").strip().upper()
+            if require_pkr_when_high and currency and currency != "PKR":
+                continue
+            price = _price(offer.get("price") or offer.get("lowPrice"))
+            high_price = _price(offer.get("highPrice"))
+            avail = str(offer.get("availability") or "").casefold()
+            in_stock: int | None = None
+            if any(k in avail for k in ("outofstock", "soldout", "discontinued", "unavailable")):
+                in_stock = 0
+            elif "instock" in avail:
+                in_stock = 1
+            if price is not None or in_stock is not None:
+                return price, high_price if high_price and price and high_price > price else None, in_stock
+    return None, None, None
+
+
+def resolve_daraz_shortlink(url: str) -> str:
+    parsed = urllib.parse.urlparse(url)
+    host = (parsed.hostname or "").casefold()
+    if "s.daraz.pk" not in host and "/s." not in url:
+        return url
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": BROWSER_UA,
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            final_url = resp.geturl() or url
+            if "daraz.pk/products/" in final_url:
+                return final_url
+            body = resp.read().decode("utf-8", errors="ignore")
+            m = (
+                re.search(r'<link[^>]*rel=["\']origin["\'][^>]*href=["\']([^"\']+)["\']', body, re.I)
+                or re.search(r"REDIRECTURL\s*=\s*new\s*URL\(['\"]([^'\"]+)['\"]\)", body, re.I)
+                or re.search(r'href=["\'](https://(?:www\.)?daraz\.pk/products/[^"\']+)["\']', body, re.I)
+            )
+            if m and m.group(1):
+                return m.group(1)
+            return final_url
+    except urllib.error.HTTPError as err:
+        if err.code in (404, 410):
+            return ""
+        return url
+    except Exception:
+        return url
+
+
+def fetch_shopify_product(product: dict) -> dict:
+    raw_url = product_link(product)
+    if not raw_url:
+        return {"valid": True, "delisted": True, "status": "Product delisted", "in_stock": 0, "price": None}
+
+    parsed = urllib.parse.urlparse(raw_url)
+    clean_path = parsed.path.rstrip("/")
+    if not clean_path or "/products/" not in clean_path:
+        return {"valid": False, "reason": "Not a Shopify product path"}
+
+    qs = urllib.parse.parse_qs(parsed.query)
+    wanted_vid = str(product.get("variant_id") or (qs.get("variant", [""])[0] or "")).strip()
+    js_url = f"{parsed.scheme}://{parsed.netloc}{clean_path}.js"
+
+    req = urllib.request.Request(
+        js_url,
+        headers={
+            "User-Agent": BROWSER_UA,
+            "Accept": "application/json,text/javascript,*/*;q=0.1",
+            "Accept-Language": "en-PK,en;q=0.9",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+    except urllib.error.HTTPError as err:
+        if err.code in (404, 410):
+            return {
+                "valid": True,
+                "delisted": True,
+                "status": "Product delisted",
+                "in_stock": 0,
+                "price": None,
+                "compare_at_price": None,
+            }
+        return {"valid": False, "reason": f"Shopify HTTP {err.code}"}
+    except Exception as exc:
+        return {"valid": False, "reason": f"Shopify error: {exc}"}
+
+    variants = data.get("variants") or []
+    if not isinstance(variants, list) or not variants:
+        return {
+            "valid": True,
+            "delisted": True,
+            "status": "Product delisted",
+            "in_stock": 0,
+            "price": None,
+            "compare_at_price": None,
+        }
+
+    chosen = None
+    if wanted_vid:
+        chosen = next((v for v in variants if str(v.get("id")) == wanted_vid), None)
+        if chosen is None:
+            return {
+                "valid": True,
+                "delisted": False,
+                "in_stock": 0,
+                "price": _price(product.get("current_price")),
+                "compare_at_price": _price(product.get("compare_at_price")),
+                "reason": f"Variant {wanted_vid} missing",
+            }
+    else:
+        chosen = variants[0]
+
+    raw_cents = chosen.get("price")
+    price_pkr = int(round(float(raw_cents) / 100.0)) if raw_cents is not None else None
+    raw_cmp = chosen.get("compare_at_price")
+    cmp_pkr = int(round(float(raw_cmp) / 100.0)) if raw_cmp is not None and float(raw_cmp) > 0 else None
+
+    if price_pkr is not None and not is_sane_price(product, price_pkr):
+        return {"valid": False, "reason": f"Rejected implausible Shopify price Rs. {price_pkr}"}
+
+    avail = bool(chosen.get("available")) if "available" in chosen else bool(data.get("available", False))
+    return {
+        "valid": True,
+        "delisted": False,
+        "price": price_pkr,
+        "compare_at_price": cmp_pkr if cmp_pkr and price_pkr and cmp_pkr >= price_pkr else None,
+        "in_stock": 1 if avail else 0,
+        "name": data.get("title") or product.get("name"),
+        "source": "shopify_js",
+    }
+
+
+async def fetch_daraz_product(page, product: dict) -> dict:
+    raw_url = str(product.get("resolved_url") or product.get("variant_url") or product.get("url") or "").strip()
+    if not is_valid_product_url(raw_url):
+        return {"valid": True, "delisted": True, "status": "Product delisted", "in_stock": 0, "price": None}
+
+    target_url = resolve_daraz_shortlink(raw_url)
+    if not target_url or not is_valid_product_url(target_url):
+        return {"valid": True, "delisted": True, "status": "Product delisted", "in_stock": 0, "price": None}
+
+    response_status: int | None = None
     html_text = ""
-    for _ in range(3):
+    for attempt in range(2):
         try:
-            response = await page.goto(target_url, wait_until="domcontentloaded", timeout=90_000)
+            response = await page.goto(target_url, wait_until="domcontentloaded", timeout=60_000)
             response_status = response.status if response else None
+            if response_status in (404, 410):
+                return {
+                    "valid": True,
+                    "delisted": True,
+                    "status": "Product delisted",
+                    "in_stock": 0,
+                    "price": None,
+                    "resolved_url": target_url,
+                }
             try:
-                await page.wait_for_load_state("networkidle", timeout=8_000)
+                await page.wait_for_selector(
+                    ".pdp-product-price, #module_product_price_1, .lzdrwb-error-notice, .pdp-mod-product-info-section",
+                    timeout=8_000,
+                )
+            except Exception:
+                pass
+            try:
+                await page.wait_for_load_state("networkidle", timeout=5_000)
             except Exception:
                 pass
             html_text = await page.content()
             break
         except Exception as exc:
-            last_error = exc
+            if attempt == 1:
+                return {"valid": False, "reason": f"Daraz load error: {exc}"}
             await asyncio.sleep(2)
-    else:
-        return {"valid": False, "in_stock": 0, "price": None}
-
-    body = html.unescape(re.sub(r"<[^>]+>", " ", html_text))
-    metadata = PageMetadata()
-    metadata.feed(html_text)
 
     try:
-        h1 = await page.locator("h1").first.inner_text(timeout=1_500)
+        body_text = (await page.inner_text("body")) or ""
     except Exception:
-        h1 = ""
-    title = h1 or metadata.meta.get("og:title") or "Product"
+        body_text = visible_text_from_html(html_text)
+    metadata = PageMetadata()
+    metadata.feed(html_text)
+    try:
+        title = (await page.title()) or ""
+    except Exception:
+        title = metadata.meta.get("og:title", "")
 
-    if is_unavailable_product_page(body, title, response_status):
+    if "lzdrwb-error-notice" in html_text.casefold() or is_unavailable_product_page(body_text, title, response_status):
         return {
-            "name": title,
-            "price": _price(product.get("current_price") or product.get("baseline_price")),
-            "in_stock": 0,
+            "valid": True,
             "delisted": True,
             "status": "Product delisted",
-            "valid": True,
+            "in_stock": 0,
+            "price": None,
+            "resolved_url": target_url,
         }
 
-    price = None
-    for key in ("product:price:amount", "og:price:amount"):
-        if metadata.meta.get(key):
-            price = _price(metadata.meta[key])
-            if price:
-                break
+    # Extract strictly from Daraz's main PDP DOM / __moduleData__ — NEVER from "Just For You" or whole page!
+    dom_info = await page.evaluate(
+        """() => {
+            const pickText = (selectors) => {
+                for (const sel of selectors) {
+                    const el = document.querySelector(sel);
+                    if (el && el.textContent && el.textContent.trim()) {
+                        return el.textContent.trim();
+                    }
+                }
+                return '';
+            };
 
-    if price is None:
-        found = re.findall(r"(?:Rs\.?|PKR)\s*([0-9][0-9,]*(?:\.\d{1,2})?)", body, re.I)
-        values = [_price(v) for v in found]
-        values = [v for v in values if v and v >= 20]
-        if values:
-            price = values[0]
+            const saleText = pickText([
+                '#module_product_price_1 .pdp-price_type_normal',
+                '.pdp-product-price .pdp-price_type_normal',
+                '[data-spm="product_price"] .pdp-price_type_normal',
+                '.pdp-price_color_orange'
+            ]);
+            const origText = pickText([
+                '#module_product_price_1 .pdp-price_type_deleted',
+                '.pdp-product-price .pdp-price_type_deleted',
+                '[data-spm="product_price"] .pdp-price_type_deleted'
+            ]);
+
+            let modSale = null;
+            let modOrig = null;
+            let modStock = null;
+            try {
+                const fields = window.__moduleData__?.data?.root?.fields;
+                const skuInfos = fields?.skuInfos;
+                if (skuInfos && typeof skuInfos === 'object') {
+                    const keys = Object.keys(skuInfos).filter(k => k !== '0');
+                    const chosenKey = fields?.core?.skuId || keys[0] || '0';
+                    const sku = skuInfos[chosenKey] || skuInfos[keys[0]] || skuInfos['0'];
+                    if (sku?.price?.salePrice?.value != null) modSale = sku.price.salePrice.value;
+                    if (sku?.price?.originalPrice?.value != null) modOrig = sku.price.originalPrice.value;
+                    if (typeof sku?.stock === 'number') modStock = sku.stock;
+                    else if (typeof sku?.quantity?.limit?.max === 'number') modStock = sku.quantity.limit.max;
+                }
+            } catch {}
+
+            const actionBox = document.querySelector('#module_add_to_cart, .pdp-cart-concern, #module_quantity-input, .pdp-mod-product-info-section');
+            const actionText = (actionBox?.innerText || '').toLowerCase();
+            const buyButtons = Array.from(document.querySelectorAll('#module_add_to_cart button, .pdp-cart-concern button, .pdp-button'));
+            const hasActiveBuyBtn = buyButtons.some(btn => {
+                const txt = (btn.textContent || '').toLowerCase();
+                const disabled = btn.disabled || btn.getAttribute('aria-disabled') === 'true' || btn.classList.contains('disabled');
+                return !disabled && (txt.includes('add to cart') || txt.includes('buy now'));
+            });
+            const hasOosSignal =
+                actionText.includes('out of stock') ||
+                actionText.includes('sold out') ||
+                actionText.includes('currently unavailable') ||
+                actionText.includes('notify me');
+
+            const hasPdpRoot = Boolean(document.querySelector('.pdp-block, #module_product_title_1, #module_product_price_1, .pdp-mod-product-info-section'));
+
+            return {
+                hasPdpRoot,
+                saleText,
+                origText,
+                modSale,
+                modOrig,
+                modStock,
+                hasActiveBuyBtn,
+                hasOosSignal
+            };
+        }"""
+    )
+
+    ld_price, ld_cmp, ld_stock = _extract_ld_offer(metadata.jsonld, require_pkr_when_high=True)
+    price = _price(dom_info.get("modSale")) or _price(dom_info.get("saleText")) or ld_price
+    compare_at = _price(dom_info.get("modOrig")) or _price(dom_info.get("origText")) or ld_cmp
+
+    if price is None and not dom_info.get("hasPdpRoot"):
+        return {"valid": False, "reason": "PDP container not rendered (avoiding random card scrape)"}
+
+    if price is not None and not is_sane_price(product, price):
+        return {"valid": False, "reason": f"Rejected implausible Daraz price Rs. {price}"}
+
+    # Determine stock conservatively from explicit PDP signals
+    mod_stock = dom_info.get("modStock")
+    if dom_info.get("hasOosSignal"):
+        in_stock: int | None = 0
+    elif isinstance(mod_stock, (int, float)):
+        in_stock = 1 if mod_stock > 0 else 0
+    elif dom_info.get("hasActiveBuyBtn"):
+        in_stock = 1
+    elif ld_stock is not None:
+        in_stock = ld_stock
+    else:
+        in_stock = None
+
+    if price is None and in_stock is None:
+        return {"valid": False, "reason": "Could not verify Daraz price or stock"}
 
     return {
-        "name": title,
+        "valid": True,
+        "delisted": False,
         "price": price,
-        "compare_at_price": None,
-        "in_stock": 1 if price else 0,
-        "valid": price is not None,
+        "compare_at_price": compare_at if compare_at and price and compare_at >= price else None,
+        "in_stock": in_stock,
+        "resolved_url": target_url,
+        "source": "daraz_pdp",
     }
 
 
-async def main():
+async def fetch_generic_product(page, product: dict) -> dict:
+    target_url = product_link(product)
+    if not target_url:
+        return {"valid": True, "delisted": True, "status": "Product delisted", "in_stock": 0, "price": None}
+
+    response_status: int | None = None
+    html_text = ""
+    try:
+        response = await page.goto(target_url, wait_until="domcontentloaded", timeout=60_000)
+        response_status = response.status if response else None
+        if response_status in (404, 410):
+            return {"valid": True, "delisted": True, "status": "Product delisted", "in_stock": 0, "price": None}
+        try:
+            await page.wait_for_load_state("networkidle", timeout=6_000)
+        except Exception:
+            pass
+        html_text = await page.content()
+    except Exception as exc:
+        return {"valid": False, "reason": f"Generic load error: {exc}"}
+
+    try:
+        body_text = (await page.inner_text("body")) or ""
+    except Exception:
+        body_text = visible_text_from_html(html_text)
+    metadata = PageMetadata()
+    metadata.feed(html_text)
+    title = metadata.meta.get("og:title") or ""
+    if is_unavailable_product_page(body_text, title, response_status):
+        return {"valid": True, "delisted": True, "status": "Product delisted", "in_stock": 0, "price": None}
+
+    price, compare_at, in_stock = _extract_ld_offer(metadata.jsonld, require_pkr_when_high=True)
+    meta_currency = (
+        metadata.meta.get("product:price:currency") or metadata.meta.get("og:price:currency") or ""
+    ).strip().upper()
+    if price is None and (not meta_currency or meta_currency == "PKR"):
+        for key in ("product:price:amount", "og:price:amount"):
+            if metadata.meta.get(key):
+                price = _price(metadata.meta[key])
+                if price:
+                    break
+
+    if price is None or not is_sane_price(product, price):
+        return {"valid": False, "reason": "No verified PKR price found"}
+
+    return {
+        "valid": True,
+        "delisted": False,
+        "price": price,
+        "compare_at_price": compare_at,
+        "in_stock": in_stock,
+        "source": "generic_meta",
+    }
+
+
+def maybe_add_product_from_env(products: list[dict], timestamp: str) -> None:
+    raw = os.getenv("ADD_PRODUCT_JSON", "").strip()
+    if not raw:
+        return
+    try:
+        if raw.startswith("{"):
+            new_item = json.loads(raw)
+            if isinstance(new_item, dict) and new_item.get("url"):
+                if not any(p.get("url") == new_item["url"] for p in products):
+                    new_item.setdefault("history_file", f"{_safe_history_stem(new_item['url'])}_history.csv")
+                    new_item.setdefault("last_checked_at", timestamp)
+                    products.append(new_item)
+                    print(f"  + Added product from ADD_PRODUCT_JSON: {new_item.get('name') or new_item['url']}")
+        elif is_valid_product_url(raw):
+            if not any(p.get("url") == raw for p in products):
+                products.append({
+                    "name": urllib.parse.urlparse(raw).hostname or "Tracked Product",
+                    "url": raw,
+                    "history_file": f"{_safe_history_stem(raw)}_history.csv",
+                    "last_checked_at": timestamp,
+                })
+                print(f"  + Added product URL from ADD_PRODUCT_JSON: {raw}")
+    except Exception as exc:
+        print(f"  WARN: Invalid ADD_PRODUCT_JSON ignored: {exc}")
+
+
+def update_audit_state_if_due(now_dt: datetime) -> None:
+    pkt_now = now_dt.astimezone(KARACHI)
+    if pkt_now.hour < 9:
+        return
+    today_str = pkt_now.strftime("%Y-%m-%d")
+    current_date = ""
+    if AUDIT_STATE_PATH.exists():
+        try:
+            current_date = str(json.loads(AUDIT_STATE_PATH.read_text(encoding="utf-8")).get("last_completed_local_date") or "")
+        except Exception:
+            current_date = ""
+    if current_date != today_str:
+        AUDIT_STATE_PATH.write_text(
+            json.dumps(
+                {
+                    "last_completed_local_date": today_str,
+                    "last_completed_at": now_dt.strftime("%Y-%m-%d %H:%M UTC"),
+                },
+                indent=2,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+
+def process_product_result(
+    product: dict,
+    data: dict,
+    timestamp: str,
+    pkt_stamp: str,
+    dry_run: bool = False,
+) -> tuple[bool, bool]:
+    """Apply fetch result to product & CSV history. Returns (history_changed, notified)."""
+    name = str(product.get("name") or "Tracked Product")
+    link = product_link(product)
+    history_file = product.get("history_file") or f"{_safe_history_stem(link or name)}_history.csv"
+    product["history_file"] = history_file
+
+    history = load_history(history_file)
+    history, removed_corrupt = remove_corrupt_currency_rows(product, history)
+    if removed_corrupt > 0 and not dry_run:
+        print(f"    Cleaned {removed_corrupt} corrupt currency-glitch row(s) from {history_file}")
+        save_history(history_file, history)
+
+    if not data.get("valid"):
+        reason = data.get("reason") or "Fetch failed"
+        print(f"  [SKIP] {name[:48]} -> {reason}")
+        return False, False
+
+    if data.get("resolved_url") and is_valid_product_url(data["resolved_url"]) and is_daraz_url(data["resolved_url"]):
+        product["resolved_url"] = data["resolved_url"]
+
+    prev_delisted = bool(product.get("delisted") or product.get("status") == "Product delisted")
+    prev_price = _price(product.get("current_price")) or _price(product.get("baseline_price"))
+    prev_stock = 0 if prev_delisted else (1 if int(product.get("in_stock", 0) or 0) > 0 else 0)
+
+    is_delisted = bool(data.get("delisted"))
+    new_price = _price(data.get("price"))
+    new_cmp = _price(data.get("compare_at_price"))
+    raw_stock = data.get("in_stock")
+    new_stock = 0 if is_delisted else (int(raw_stock) if raw_stock in (0, 1) else prev_stock)
+
+    product["last_checked_at"] = timestamp
+    if is_delisted:
+        product["delisted"] = True
+        product["status"] = "Product delisted"
+        product["in_stock"] = 0
+    else:
+        product["delisted"] = False
+        product["status"] = "In Stock" if new_stock > 0 else "Out of Stock"
+        product["in_stock"] = new_stock
+        if new_price is not None:
+            product["current_price"] = new_price
+            if not _price(product.get("baseline_price")):
+                product["baseline_price"] = new_price
+        if new_cmp is not None:
+            product["compare_at_price"] = new_cmp
+
+    lowest_price = compute_lowest_valid_price(
+        product,
+        history,
+        new_price if (not is_delisted and new_price is not None) else prev_price,
+    )
+    if lowest_price is not None:
+        product["lowest_price"] = lowest_price
+
+    # Find last reliable history entry
+    last_reliable = next(
+        (
+            r for r in reversed(history)
+            if str(r.get("price") or "").strip()
+            and "unreliable" not in str(r.get("event") or "")
+            and "rejected_price" not in str(r.get("event") or "")
+        ),
+        None,
+    )
+    last_csv_price = _price(last_reliable.get("price")) if last_reliable else None
+    last_csv_stock = read_stock(last_reliable, default=prev_stock) if last_reliable else prev_stock
+    last_csv_event = str(last_reliable.get("event") or "") if last_reliable else ""
+
+    events: list[str] = []
+    notified = False
+    has_prior_history = len(history) > 0
+
+    if not has_prior_history:
+        if new_price is not None or prev_price is not None:
+            events.append("baseline")
+    elif is_delisted:
+        if not prev_delisted and "delisted" not in last_csv_event:
+            events.append("delisted")
+            msg = (
+                f"{name}\n"
+                f"Status: Product delisted / link unavailable\n"
+                f"Last price: {fmt_price(prev_price)}\n"
+                f"{pkt_stamp}"
+            )
+            notified = notify("⚠️ Product Delisted", msg, "warning,no_entry", link, lowest_price, dry_run=dry_run)
+    else:
+        if prev_delisted:
+            events.append("restock" if new_stock == 1 else "relisted")
+            msg = (
+                f"{name}\n"
+                f"Status: Product is back online ({stock_label(new_stock)})\n"
+                f"Price: {fmt_price(new_price or prev_price)}\n"
+                f"{pkt_stamp}"
+            )
+            notified = notify("🔄 Product Back Online", msg, "arrows_counterclockwise", link, lowest_price, dry_run=dry_run)
+
+        if new_price is not None and last_csv_price is not None and new_price != last_csv_price:
+            is_drop = new_price < last_csv_price
+            is_atl = is_drop and lowest_price is not None and new_price <= lowest_price
+            events.append("price_change")
+            if is_atl:
+                events.append("all_time_low")
+            emoji = "📉" if is_drop else "📈"
+            title = "All-Time Low Price!" if is_atl else ("Price Drop" if is_drop else "Price Increase")
+            tags = "tada,money_with_wings" if is_atl else ("chart_with_downwards_trend" if is_drop else "chart_with_upwards_trend")
+            msg = (
+                f"{emoji} {name}\n"
+                f"{fmt_price(last_csv_price)} -> {fmt_price(new_price)}\n"
+                f"Availability: {stock_label(new_stock)}\n"
+                f"{pkt_stamp}"
+            )
+            notified = notify(title, msg, tags, link, lowest_price, dry_run=dry_run) or notified
+
+        if not prev_delisted and new_stock in (0, 1) and new_stock != last_csv_stock:
+            if new_stock == 1:
+                events.append("restock")
+                msg = (
+                    f"{name}\n"
+                    f"Back in stock at {fmt_price(new_price or prev_price)}\n"
+                    f"{pkt_stamp}"
+                )
+                notified = notify("✅ Back in Stock", msg, "white_check_mark,bell", link, lowest_price, dry_run=dry_run) or notified
+            else:
+                events.append("out_of_stock")
+                msg = (
+                    f"{name}\n"
+                    f"Now out of stock (last price {fmt_price(new_price or prev_price)})\n"
+                    f"{pkt_stamp}"
+                )
+                notified = notify("⚠️ Out of Stock", msg, "warning", link, lowest_price, dry_run=dry_run) or notified
+
+    state_tag = "DELISTED" if is_delisted else ("IN_STOCK" if new_stock == 1 else "OUT")
+    price_disp = fmt_price(new_price if new_price is not None else prev_price)
+    if events:
+        event_str = ";".join(events)
+        row_price = (prev_price if is_delisted else (new_price if new_price is not None else prev_price))
+        print(f"  [CHANGED:{event_str}] {name[:42]} -> {price_disp} ({state_tag})")
+        if not dry_run:
+            history.append({
+                "timestamp": timestamp,
+                "price": "" if row_price is None else row_price,
+                "compare_at_price": "" if new_cmp is None else new_cmp,
+                "upcoming_sale_price": "",
+                "upcoming_sale_days": "",
+                "upcoming_sale_notified_date": str(product.get("upcoming_sale_notified_date") or ""),
+                "in_stock": new_stock,
+                "event": event_str,
+            })
+            save_history(history_file, history)
+            product["last_change_at"] = timestamp
+            product["last_change_event"] = events[0]
+        return True, notified
+
+    print(f"  [OK] {name[:48]} -> {price_disp} ({state_tag})")
+    return False, False
+
+
+async def main() -> None:
+    dry_run = "--dry-run" in sys.argv
     now_dt = datetime.now(timezone.utc)
     timestamp = now_dt.strftime("%Y-%m-%d %H:%M UTC")
+    pkt_stamp = now_dt.astimezone(KARACHI).strftime("%a %b %d %H:%M:%S GMT+05:00 %Y")
+
     products = _read_products()
-    print(f"[{timestamp}] Checking {len(products)} product(s)")
+    if not dry_run:
+        maybe_add_product_from_env(products, timestamp)
+    print(f"[{timestamp}] Checking {len(products)} product(s){' [DRY-RUN]' if dry_run else ''} | ntfy={'ON' if NTFY_TOPIC else 'OFF'}")
 
-    from playwright.async_api import async_playwright
+    changes_count = 0
+    notif_count = 0
+    browser_products = [p for p in products if not is_shopify_product(p)]
 
-    async with async_playwright() as playwright:
-        browser = await playwright.chromium.launch(args=["--no-sandbox", "--disable-setuid-sandbox"])
-        page = await browser.new_page(user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
+    # 1. Check Shopify products cleanly via .js API (exact PKR & variant stock)
+    for product in products:
+        if not is_shopify_product(product):
+            continue
+        data = fetch_shopify_product(product)
+        changed, sent = process_product_result(product, data, timestamp, pkt_stamp, dry_run=dry_run)
+        if changed:
+            changes_count += 1
+        if sent:
+            notif_count += 1
 
-        for product in products:
-            try:
-                data = await fetch_product(page, product)
-            except Exception as exc:
-                print(f"  ❌ Fetch failed for {product.get('name')}: {exc}")
-                continue
+    # 2. Check Daraz & generic products via Playwright Chromium
+    if browser_products:
+        from playwright.async_api import async_playwright
 
-            price = data.get("price")
-            in_stock = data.get("in_stock", 0)
-            if data.get("delisted"):
-                product["delisted"] = True
-                product["status"] = "Product delisted"
-                product["in_stock"] = 0
-            if price is not None:
-                product["current_price"] = price
-                product["lowest_price"] = min(product.get("lowest_price", price), price)
-            product["in_stock"] = in_stock
-            product["last_checked_at"] = timestamp
+        async with async_playwright() as playwright:
+            browser = await playwright.chromium.launch(args=["--no-sandbox", "--disable-setuid-sandbox"])
+            context = await browser.new_context(
+                user_agent=BROWSER_UA,
+                locale="en-PK",
+                timezone_id="Asia/Karachi",
+            )
+            page = await context.new_page()
 
-            history_file = product.get("history_file") or f"{_safe_history_stem(product.get('url','item'))}_history.csv"
-            product["history_file"] = history_file
-            history = load_history(history_file)
-            last_reliable = next((row for row in reversed(history) if str(row.get("price", "")).strip()), None)
-            last_price = _price(last_reliable.get("price")) if last_reliable else _price(product.get("baseline_price"))
-            last_stock = read_stock(last_reliable or {}, default=-1)
+            for product in browser_products:
+                url = product_link(product) or ""
+                try:
+                    if is_daraz_url(url):
+                        data = await fetch_daraz_product(page, product)
+                    else:
+                        data = await fetch_generic_product(page, product)
+                except Exception as exc:
+                    data = {"valid": False, "reason": str(exc)}
+                changed, sent = process_product_result(product, data, timestamp, pkt_stamp, dry_run=dry_run)
+                if changed:
+                    changes_count += 1
+                if sent:
+                    notif_count += 1
 
-            if price is not None and should_log_history_entry(last_reliable, price, in_stock, last_price, last_stock):
-                history.append({
-                    "timestamp": timestamp,
-                    "price": price,
-                    "compare_at_price": "",
-                    "upcoming_sale_price": "",
-                    "upcoming_sale_days": "",
-                    "upcoming_sale_notified_date": "",
-                    "in_stock": in_stock,
-                    "event": "price_change" if last_price and price != last_price else "baseline",
-                })
-                save_history(history_file, history)
+            await browser.close()
 
-        await browser.close()
+    if not dry_run:
+        save_products(products)
+        update_audit_state_if_due(now_dt)
 
-    save_products(products)
-    print("  ✅ Price check completed successfully.")
+    print(f"  Completed: {len(products)} checked, {changes_count} changed, {notif_count} notified.")
 
 
 if __name__ == "__main__":
