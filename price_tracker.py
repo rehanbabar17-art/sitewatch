@@ -423,7 +423,18 @@ def fetch_shopify_product(product: dict) -> dict:
                     },
                 )
                 with urllib.request.urlopen(html_req, timeout=20) as hresp:
+                    final_html_url = hresp.geturl() or html_url
                     html_text = hresp.read().decode("utf-8", errors="replace")
+                # If a removed product redirects to the homepage or a collection (no longer /products/...), it IS delisted
+                if "/products/" not in urllib.parse.urlparse(final_html_url).path:
+                    return {
+                        "valid": True,
+                        "delisted": True,
+                        "status": "Product delisted",
+                        "in_stock": 0,
+                        "price": None,
+                        "compare_at_price": None,
+                    }
                 metadata = PageMetadata()
                 metadata.feed(html_text)
                 vis_text = visible_text_from_html(html_text)
