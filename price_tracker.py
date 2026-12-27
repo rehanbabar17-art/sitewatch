@@ -410,6 +410,43 @@ def fetch_shopify_product(product: dict) -> dict:
             data = json.loads(resp.read().decode("utf-8", errors="replace"))
     except urllib.error.HTTPError as err:
         if err.code in (404, 410):
+            # Headless Shopify storefronts (e.g. cougar.com.pk) disable /products/<handle>.js while
+            # serving live HTML with JSON-LD Product schema. Verify the HTML page before marking delisted!
+            html_url = f"{parsed.scheme}://{parsed.netloc}{clean_path}"
+            try:
+                html_req = urllib.request.Request(
+                    html_url,
+                    headers={
+                        "User-Agent": BROWSER_UA,
+                        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                        "Accept-Language": "en-PK,en;q=0.9",
+                    },
+                )
+                with urllib.request.urlopen(html_req, timeout=20) as hresp:
+                    html_text = hresp.read().decode("utf-8", errors="replace")
+                metadata = PageMetadata()
+                metadata.feed(html_text)
+                vis_text = visible_text_from_html(html_text)
+                page_title = metadata.meta.get("og:title") or ""
+                if not is_unavailable_product_page(vis_text, page_title, hresp.status):
+                    ld_price, ld_cmp, ld_stock = _extract_ld_offer(metadata.jsonld, require_pkr_when_high=True)
+                    if ld_price is not None and is_sane_price(product, ld_price):
+                        return {
+                            "valid": True,
+                            "delisted": False,
+                            "price": ld_price,
+                            "compare_at_price": ld_cmp,
+                            "in_stock": ld_stock,
+                            "name": page_title or product.get("name"),
+                            "source": "html_jsonld",
+                        }
+                    return {"valid": False, "reason": "Shopify .js 404 but HTML page is live 200 (avoiding false delisted)"}
+            except urllib.error.HTTPError as herr:
+                if herr.code not in (404, 410):
+                    return {"valid": False, "reason": f"Shopify .js 404 and HTML HTTP {herr.code}"}
+            except Exception as hexc:
+                return {"valid": False, "reason": f"Shopify .js 404 and HTML check failed: {hexc}"}
+
             return {
                 "valid": True,
                 "delisted": True,
