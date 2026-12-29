@@ -1022,9 +1022,15 @@ def process_product_result(
             events.append("price_change")
             if is_atl:
                 events.append("all_time_low")
-            emoji = "📉" if is_drop else "📈"
-            title = f"{emoji} {name}"
-            tags = "tada,money_with_wings" if is_atl else ("chart_with_downwards_trend" if is_drop else "chart_with_upwards_trend")
+            if is_atl:
+                title = f"🔥🏆 ALL-TIME LOW: {name}"
+                tags = "tada,money_with_wings,fire"
+            elif is_drop:
+                title = f"📉 {name}"
+                tags = "chart_with_downwards_trend"
+            else:
+                title = f"📈 {name}"
+                tags = "chart_with_upwards_trend"
             msg_lines = [f"{fmt_price(last_csv_price)} -> {fmt_price(new_price)}"]
             if new_cmp is not None and new_cmp > new_price:
                 msg_lines.append(f"Sale/list price: {fmt_price(new_cmp)}")
