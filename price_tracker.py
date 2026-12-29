@@ -919,7 +919,13 @@ def process_product_result(
 
     prev_delisted = bool(product.get("delisted") or product.get("status") == "Product delisted")
     prev_price = _price(product.get("current_price")) or _price(product.get("baseline_price"))
-    prev_stock = 0 if prev_delisted else (1 if int(product.get("in_stock", 0) or 0) > 0 else 0)
+    raw_prev_stock = product.get("in_stock")
+    if prev_delisted:
+        prev_stock = 0
+    elif raw_prev_stock == -1 or str(raw_prev_stock).strip() == "-1":
+        prev_stock = -1
+    else:
+        prev_stock = 1 if int(raw_prev_stock or 0) > 0 else 0
 
     is_delisted = bool(data.get("delisted"))
     new_price = _price(data.get("price"))
@@ -947,9 +953,10 @@ def process_product_result(
         product["in_stock"] = new_stock
         if new_price is not None:
             product["current_price"] = new_price
+            product["compare_at_price"] = new_cmp
             if not _price(product.get("baseline_price")):
                 product["baseline_price"] = new_price
-        if new_cmp is not None:
+        elif new_cmp is not None:
             product["compare_at_price"] = new_cmp
 
     lowest_price = compute_lowest_valid_price(
@@ -984,23 +991,30 @@ def process_product_result(
     elif is_delisted:
         if not prev_delisted and "delisted" not in last_csv_event:
             events.append("delisted")
-            msg = (
-                f"{name}\n"
-                f"Status: Product delisted / link unavailable\n"
-                f"Last price: {fmt_price(prev_price)}\n"
-                f"{pkt_stamp}"
+            msg = f"Last price: {fmt_price(prev_price)}"
+            notified = notify(
+                f"🚫 {name} has been delisted.",
+                msg,
+                "warning,no_entry",
+                link,
+                lowest_price,
+                dry_run=dry_run,
             )
-            notified = notify("⚠️ Product Delisted", msg, "warning,no_entry", link, lowest_price, dry_run=dry_run)
     else:
         if prev_delisted:
             events.append("restock" if new_stock == 1 else "relisted")
             msg = (
-                f"{name}\n"
-                f"Status: Product is back online ({stock_label(new_stock)})\n"
-                f"Price: {fmt_price(new_price or prev_price)}\n"
-                f"{pkt_stamp}"
+                f"Current price: {fmt_price(new_price or prev_price)}\n"
+                f"Availability: {stock_label(new_stock)}"
             )
-            notified = notify("🔄 Product Back Online", msg, "arrows_counterclockwise", link, lowest_price, dry_run=dry_run)
+            notified = notify(
+                f"🔄 {name} is back online!",
+                msg,
+                "arrows_counterclockwise",
+                link,
+                lowest_price,
+                dry_run=dry_run,
+            )
 
         if new_price is not None and last_csv_price is not None and new_price != last_csv_price:
             is_drop = new_price < last_csv_price
@@ -1009,33 +1023,38 @@ def process_product_result(
             if is_atl:
                 events.append("all_time_low")
             emoji = "📉" if is_drop else "📈"
-            title = "All-Time Low Price!" if is_atl else ("Price Drop" if is_drop else "Price Increase")
+            title = f"{emoji} {name}"
             tags = "tada,money_with_wings" if is_atl else ("chart_with_downwards_trend" if is_drop else "chart_with_upwards_trend")
-            msg = (
-                f"{emoji} {name}\n"
-                f"{fmt_price(last_csv_price)} -> {fmt_price(new_price)}\n"
-                f"Availability: {stock_label(new_stock)}\n"
-                f"{pkt_stamp}"
-            )
+            msg_lines = [f"{fmt_price(last_csv_price)} -> {fmt_price(new_price)}"]
+            if new_cmp is not None and new_cmp > new_price:
+                msg_lines.append(f"Sale/list price: {fmt_price(new_cmp)}")
+            msg_lines.append(f"Availability: {stock_label(new_stock)}")
+            msg = "\n".join(msg_lines)
             notified = notify(title, msg, tags, link, lowest_price, dry_run=dry_run) or notified
 
         if not prev_delisted and new_stock in (0, 1) and new_stock != last_csv_stock:
             if new_stock == 1:
                 events.append("restock")
-                msg = (
-                    f"{name}\n"
-                    f"Back in stock at {fmt_price(new_price or prev_price)}\n"
-                    f"{pkt_stamp}"
-                )
-                notified = notify("✅ Back in Stock", msg, "white_check_mark,bell", link, lowest_price, dry_run=dry_run) or notified
+                msg = f"Current price: {fmt_price(new_price or prev_price)}"
+                notified = notify(
+                    f"✅ {name} is back in stock!",
+                    msg,
+                    "white_check_mark,bell",
+                    link,
+                    lowest_price,
+                    dry_run=dry_run,
+                ) or notified
             else:
                 events.append("out_of_stock")
-                msg = (
-                    f"{name}\n"
-                    f"Now out of stock (last price {fmt_price(new_price or prev_price)})\n"
-                    f"{pkt_stamp}"
-                )
-                notified = notify("⚠️ Out of Stock", msg, "warning", link, lowest_price, dry_run=dry_run) or notified
+                msg = f"Current price: {fmt_price(new_price or prev_price)}"
+                notified = notify(
+                    f"🚨 {name} is no longer available.",
+                    msg,
+                    "rotating_light,warning",
+                    link,
+                    lowest_price,
+                    dry_run=dry_run,
+                ) or notified
 
     state_tag = "DELISTED" if is_delisted else ("IN_STOCK" if new_stock == 1 else "OUT")
     reason_suffix = f" [{data['stock_reason']}]" if data.get("stock_reason") else ""
