@@ -160,12 +160,38 @@ def is_valid_product_url(raw: str | None) -> bool:
     return True
 
 
+def extract_variant_id(product: dict) -> str:
+    explicit = str(product.get("variant_id") or "").strip()
+    if explicit:
+        return explicit
+    for key in ("variant_url", "url", "resolved_url"):
+        val = str(product.get(key) or "").strip()
+        if not val:
+            continue
+        qs = urllib.parse.parse_qs(urllib.parse.urlparse(val).query)
+        vid = (qs.get("variant", [""])[0] or "").strip()
+        if vid:
+            return vid
+    return ""
+
+
 def product_link(product: dict) -> str | None:
-    for key in ("variant_url", "resolved_url", "url"):
+    valid_urls: list[tuple[str, str]] = []
+    for key in ("variant_url", "url", "resolved_url"):
         val = str(product.get(key) or "").strip()
         if is_valid_product_url(val):
+            valid_urls.append((key, val))
+    if not valid_urls:
+        return None
+    # Prefer any URL that preserves a Shopify ?variant= parameter (never let a stripped resolved_url drop it)
+    for _key, val in valid_urls:
+        if "variant=" in val:
             return val
-    return None
+    by_key = dict(valid_urls)
+    for key in ("variant_url", "resolved_url", "url"):
+        if key in by_key:
+            return by_key[key]
+    return valid_urls[0][1]
 
 
 def is_daraz_url(url: str) -> bool:
@@ -393,8 +419,7 @@ def fetch_shopify_product(product: dict) -> dict:
     if not clean_path or "/products/" not in clean_path:
         return {"valid": False, "reason": "Not a Shopify product path"}
 
-    qs = urllib.parse.parse_qs(parsed.query)
-    wanted_vid = str(product.get("variant_id") or (qs.get("variant", [""])[0] or "")).strip()
+    wanted_vid = extract_variant_id(product)
     js_url = f"{parsed.scheme}://{parsed.netloc}{clean_path}.js"
 
     req = urllib.request.Request(
@@ -504,8 +529,12 @@ def fetch_shopify_product(product: dict) -> dict:
     if price_pkr is not None and not is_sane_price(product, price_pkr):
         return {"valid": False, "reason": f"Rejected implausible Shopify price Rs. {price_pkr}"}
 
-    avail = bool(chosen.get("available")) if "available" in chosen else bool(data.get("available", False))
-    return {
+    if wanted_vid:
+        avail = bool(chosen.get("available")) if "available" in chosen else bool(data.get("available", False))
+    else:
+        avail = bool(data.get("available")) if "available" in data else any(bool(v.get("available")) for v in variants)
+
+    result = {
         "valid": True,
         "delisted": False,
         "price": price_pkr,
@@ -514,6 +543,10 @@ def fetch_shopify_product(product: dict) -> dict:
         "name": data.get("title") or product.get("name"),
         "source": "shopify_js",
     }
+    if wanted_vid:
+        result["variant_id"] = wanted_vid
+        result["variant_url"] = f"{parsed.scheme}://{parsed.netloc}{clean_path}?variant={wanted_vid}"
+    return result
 
 
 async def fetch_daraz_product(page, product: dict) -> dict:
@@ -916,6 +949,15 @@ def process_product_result(
 
     if data.get("resolved_url") and is_valid_product_url(data["resolved_url"]) and is_daraz_url(data["resolved_url"]):
         product["resolved_url"] = data["resolved_url"]
+    if data.get("variant_id"):
+        vid = str(data["variant_id"]).strip()
+        vurl = str(data.get("variant_url") or "").strip()
+        if not str(product.get("variant_id") or "").strip():
+            product["variant_id"] = vid
+        if vurl and not str(product.get("variant_url") or "").strip():
+            product["variant_url"] = vurl
+        if vurl and product.get("resolved_url") and "variant=" not in str(product.get("resolved_url")):
+            product["resolved_url"] = vurl
 
     prev_delisted = bool(product.get("delisted") or product.get("status") == "Product delisted")
     prev_price = _price(product.get("current_price")) or _price(product.get("baseline_price"))
